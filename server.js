@@ -1,20 +1,20 @@
 // MARKSMEN NYC — API: Stripe Checkout, custom tee designs, email opt-in
+// Storage: MongoDB Atlas (designs, preview images, orders, subscribers)
 require("dotenv").config();
 const express = require("express");
 const cors = require("cors");
 const rateLimit = require("express-rate-limit");
 const crypto = require("crypto");
-const fs = require("fs");
-const path = require("path");
 const Stripe = require("stripe");
+const { MongoClient, Binary } = require("mongodb");
 const CATALOG = require("./catalog");
 
 const {
   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
+  MONGODB_URI, MONGODB_DB = "marksmen_nyc",
   SITE_URL = "http://localhost:5500",          // your Hostinger domain, e.g. https://marksmennyc.com
   PUBLIC_API_URL = "http://localhost:4242",     // this server's public URL (used for design preview images)
   ALLOWED_ORIGINS = "",                         // extra comma-separated origins (e.g. https://www.marksmennyc.com)
-  DATA_DIR = path.join(__dirname, "data"),      // on Render, point this at a persistent disk
   ADMIN_KEY = "",
   KLAVIYO_PRIVATE_KEY, KLAVIYO_LIST_ID,
   FREE_SHIPPING_MIN = "15000", SHIPPING_RATE = "800",
@@ -22,18 +22,38 @@ const {
   PORT = 4242
 } = process.env;
 
+if (!MONGODB_URI) { console.error("❌ MONGODB_URI is not set. Add your MongoDB Atlas connection string."); process.exit(1); }
 if (!STRIPE_SECRET_KEY) console.warn("⚠️  STRIPE_SECRET_KEY is not set. Checkout will fail.");
 const stripe = Stripe(STRIPE_SECRET_KEY || "sk_test_missing");
 
-const DESIGN_DIR = path.join(DATA_DIR, "designs");
-fs.mkdirSync(DESIGN_DIR, { recursive: true });
 const VIEWS = ["front", "back", "left", "right"];
 const PRINT_INCHES = { front: 12, back: 12, left: 4, right: 4 };  // print-area width per view
 const COLORS = ["black", "white", "heather", "red", "navy"];
 const COLOR_NAMES = { black: "Black", white: "White", heather: "Heather Gray", red: "Red", navy: "Navy Blue" };
 const LOGO_ID = /^[a-z0-9-]{1,60}$/;
+const DESIGN_ID = /^[a-f0-9]{16}$/;
 const byId = Object.fromEntries(CATALOG.map(p => [p.id, p]));
 const CUSTOM = byId["custom-tee"];
+
+// ---------- database ----------
+const client = new MongoClient(MONGODB_URI);
+let db, Designs, Previews, Orders, Subscribers;
+
+async function connectDb() {
+  await client.connect();
+  db = client.db(MONGODB_DB);
+  Designs = db.collection("designs");          // { _id: designId, color, views, unitPrice, createdAt, orders: [] }
+  Previews = db.collection("design_previews"); // { designId, view, image (jpeg), createdAt }
+  Orders = db.collection("orders");            // one per paid Stripe Checkout session
+  Subscribers = db.collection("subscribers");  // popup + footer sign-ups
+  await Promise.all([
+    Previews.createIndex({ designId: 1, view: 1 }, { unique: true }),
+    Orders.createIndex({ sessionId: 1 }, { unique: true }),
+    Orders.createIndex({ createdAt: -1 }),
+    Subscribers.createIndex({ email: 1 }, { unique: true })
+  ]);
+  console.log(`🍃 Connected to MongoDB (${MONGODB_DB})`);
+}
 
 const app = express();
 app.set("trust proxy", 1);
@@ -56,9 +76,11 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
       const session = await stripe.checkout.sessions.retrieve(event.data.object.id, { expand: ["line_items.data.price.product"] });
       const order = {
         sessionId: session.id,
-        createdAt: new Date().toISOString(),
+        createdAt: new Date(),
+        status: "paid",
         email: session.customer_details?.email,
         name: session.customer_details?.name,
+        phone: session.customer_details?.phone,
         shipping: session.shipping_details || session.collected_information?.shipping_details || null,
         amountTotal: session.amount_total,
         items: session.line_items.data.map(li => ({
@@ -70,18 +92,18 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
           designId: li.price.product.metadata.design_id || null
         }))
       };
-      appendJson(path.join(DATA_DIR, "orders.json"), order);
-      // mark custom designs as ordered so you know which ones to print
-      order.items.filter(i => i.designId).forEach(i => {
-        const f = path.join(DESIGN_DIR, i.designId, "design.json");
-        if (fs.existsSync(f)) {
-          const d = JSON.parse(fs.readFileSync(f, "utf8"));
-          d.orders = [...(d.orders || []), { sessionId: session.id, size: i.size, qty: i.qty }];
-          fs.writeFileSync(f, JSON.stringify(d, null, 2));
-        }
-      });
-      console.log(`✅ Order ${session.id}: ${order.items.length} line(s), ${order.amountTotal / 100} USD`);
-    } catch (e) { console.error("Order save failed:", e); }
+      // upsert = safe if Stripe sends the same event twice
+      const r = await Orders.updateOne({ sessionId: session.id }, { $setOnInsert: order }, { upsert: true });
+      if (r.upsertedCount) {
+        await Promise.all(order.items.filter(i => i.designId).map(i =>
+          Designs.updateOne({ _id: i.designId }, { $push: { orders: { sessionId: session.id, size: i.size, qty: i.qty, at: order.createdAt } } })
+        ));
+        console.log(`✅ Order ${session.id}: ${order.items.length} line(s), $${order.amountTotal / 100}`);
+      }
+    } catch (e) {
+      console.error("Order save failed:", e);
+      return res.status(500).json({ error: "save failed" }); // Stripe will retry
+    }
   }
   res.json({ received: true });
 });
@@ -89,7 +111,10 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
 const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 100, standardHeaders: true, legacyHeaders: false });
 app.use("/api", limiter);
 
-app.get("/api/health", (_req, res) => res.json({ ok: true }));
+app.get("/api/health", async (_req, res) => {
+  try { await db.command({ ping: 1 }); res.json({ ok: true, db: "up" }); }
+  catch { res.status(503).json({ ok: false, db: "down" }); }
+});
 
 // ---------- Custom tee designs ----------
 function designPrice(views) {
@@ -97,50 +122,68 @@ function designPrice(views) {
   return CUSTOM.price + Math.max(0, printed - 1) * CUSTOM.extraViewPrice;
 }
 
-app.post("/api/designs", express.json({ limit: "8mb" }), (req, res) => {
-  const { color, views, previews } = req.body || {};
-  if (!COLORS.includes(color)) return res.status(400).json({ error: "Pick a shirt color." });
-  if (!views || typeof views !== "object") return res.status(400).json({ error: "Design is empty." });
+app.post("/api/designs", express.json({ limit: "8mb" }), async (req, res) => {
+  try {
+    const { color, views, previews } = req.body || {};
+    if (!COLORS.includes(color)) return res.status(400).json({ error: "Pick a shirt color." });
+    if (!views || typeof views !== "object") return res.status(400).json({ error: "Design is empty." });
 
-  const clean = {};
-  let total = 0;
-  for (const v of VIEWS) {
-    const layers = Array.isArray(views[v]) ? views[v] : [];
-    if (layers.length > 10) return res.status(400).json({ error: "Max 10 logos per view." });
-    clean[v] = layers.map(l => ({
-      logoId: String(l.logoId), x: clamp(l.x, 0, 100), y: clamp(l.y, 0, 100), w: clamp(l.w, 5, 100), r: clamp(l.r, -180, 180)
-    })).map(l => ({ ...l, widthInches: +(l.w / 100 * PRINT_INCHES[v]).toFixed(2) }));
-    if (clean[v].some(l => !LOGO_ID.test(l.logoId))) return res.status(400).json({ error: "Unknown logo." });
-    total += clean[v].length;
-  }
-  if (!total) return res.status(400).json({ error: "Add at least one logo." });
+    const clean = {};
+    let total = 0;
+    for (const v of VIEWS) {
+      const layers = Array.isArray(views[v]) ? views[v] : [];
+      if (layers.length > 10) return res.status(400).json({ error: "Max 10 logos per view." });
+      clean[v] = layers.map(l => ({
+        logoId: String(l.logoId), x: clamp(l.x, 0, 100), y: clamp(l.y, 0, 100), w: clamp(l.w, 5, 100), r: clamp(l.r, -180, 180)
+      })).map(l => ({ ...l, widthInches: +(l.w / 100 * PRINT_INCHES[v]).toFixed(2) }));
+      if (clean[v].some(l => !LOGO_ID.test(l.logoId))) return res.status(400).json({ error: "Unknown logo." });
+      total += clean[v].length;
+    }
+    if (!total) return res.status(400).json({ error: "Add at least one logo." });
 
-  const id = crypto.randomBytes(8).toString("hex");
-  const dir = path.join(DESIGN_DIR, id);
-  fs.mkdirSync(dir, { recursive: true });
-  for (const v of VIEWS) {
-    const m = typeof previews?.[v] === "string" && previews[v].match(/^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/);
-    if (m) fs.writeFileSync(path.join(dir, `${v}.jpg`), Buffer.from(m[2], "base64"));
+    const id = crypto.randomBytes(8).toString("hex");
+    const unitPrice = designPrice(clean);
+    const now = new Date();
+    await Designs.insertOne({ _id: id, color, colorName: COLOR_NAMES[color], views: clean, unitPrice, createdAt: now, orders: [] });
+
+    const docs = [];
+    for (const v of VIEWS) {
+      const m = typeof previews?.[v] === "string" && previews[v].match(/^data:image\/(jpeg|png);base64,([A-Za-z0-9+/=]+)$/);
+      if (!m) continue;
+      const buf = Buffer.from(m[2], "base64");
+      if (buf.length > 1.5 * 1024 * 1024) continue; // skip oversized previews
+      docs.push({ designId: id, view: v, contentType: `image/${m[1]}`, image: new Binary(buf), createdAt: now });
+    }
+    if (docs.length) await Previews.insertMany(docs);
+    res.json({ id, unitPrice });
+  } catch (e) {
+    console.error("Design save failed:", e.message);
+    res.status(500).json({ error: "Couldn't save your design. Please try again." });
   }
-  const unitPrice = designPrice(clean);
-  fs.writeFileSync(path.join(dir, "design.json"), JSON.stringify({ id, color, views: clean, unitPrice, createdAt: new Date().toISOString() }, null, 2));
-  res.json({ id, unitPrice });
 });
 
 // preview images (public: used as the product picture on the Stripe checkout page)
-app.get("/api/designs/:id/:view.jpg", (req, res) => {
+app.get("/api/designs/:id/:view.jpg", async (req, res) => {
   const { id, view } = req.params;
-  if (!/^[a-f0-9]{16}$/.test(id) || !VIEWS.includes(view)) return res.sendStatus(404);
-  const f = path.join(DESIGN_DIR, id, `${view}.jpg`);
-  fs.existsSync(f) ? res.type("jpg").sendFile(f) : res.sendStatus(404);
+  if (!DESIGN_ID.test(id) || !VIEWS.includes(view)) return res.sendStatus(404);
+  const doc = await Previews.findOne({ designId: id, view });
+  if (!doc) return res.sendStatus(404);
+  res.set("Cache-Control", "public, max-age=31536000, immutable").type(doc.contentType || "image/jpeg").send(doc.image.buffer);
 });
 
 // full design data (admin only: for printing)
-app.get("/api/designs/:id", requireAdmin, (req, res) => {
-  const f = path.join(DESIGN_DIR, String(req.params.id).replace(/[^a-f0-9]/g, ""), "design.json");
-  fs.existsSync(f) ? res.sendFile(f) : res.sendStatus(404);
+app.get("/api/designs/:id", requireAdmin, async (req, res) => {
+  const d = DESIGN_ID.test(req.params.id) && await Designs.findOne({ _id: req.params.id });
+  if (!d) return res.sendStatus(404);
+  d.previews = Object.fromEntries(VIEWS.map(v => [v, `${PUBLIC_API_URL}/api/designs/${d._id}/${v}.jpg`]));
+  res.json(d);
 });
-app.get("/api/orders", requireAdmin, (_req, res) => res.json(readJson(path.join(DATA_DIR, "orders.json"))));
+
+// recent orders (admin only). ?limit=50
+app.get("/api/orders", requireAdmin, async (req, res) => {
+  const limit = Math.min(500, parseInt(req.query.limit, 10) || 50);
+  res.json(await Orders.find().sort({ createdAt: -1 }).limit(limit).toArray());
+});
 
 // ---------- Checkout ----------
 app.post("/api/checkout", express.json({ limit: "100kb" }), async (req, res) => {
@@ -160,12 +203,11 @@ app.post("/api/checkout", express.json({ limit: "100kb" }), async (req, res) => 
       let name = p.name, unit = p.price, images = p.image ? [p.image] : [], designId = "";
       if (p.id === "custom-tee") {
         designId = String(it.designId || "");
-        const f = path.join(DESIGN_DIR, designId.replace(/[^a-f0-9]/g, ""), "design.json");
-        if (!/^[a-f0-9]{16}$/.test(designId) || !fs.existsSync(f)) return res.status(400).json({ error: "We couldn't find your custom design. Please re-add it." });
-        const d = JSON.parse(fs.readFileSync(f, "utf8"));
+        const d = DESIGN_ID.test(designId) && await Designs.findOne({ _id: designId });
+        if (!d) return res.status(400).json({ error: "We couldn't find your custom design. Please re-add it." });
         unit = designPrice(d.views);  // never trust the browser's price
         name = `Custom Tee · ${COLOR_NAMES[d.color]}`;
-        images = PUBLIC_API_URL.startsWith("https://") ? [`${PUBLIC_API_URL}/api/designs/${designId}/front.jpg`] : [];
+        images = [`${PUBLIC_API_URL}/api/designs/${designId}/front.jpg`];
       }
       subtotal += unit * qty;
       line_items.push({
@@ -216,6 +258,12 @@ app.post("/api/subscribe", express.json({ limit: "10kb" }), async (req, res) => 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return res.status(400).json({ error: "Enter a valid email." });
 
   try {
+    // always keep our own copy
+    await Subscribers.updateOne(
+      { email },
+      { $setOnInsert: { email, source, createdAt: new Date() }, $set: { lastSeenAt: new Date() } },
+      { upsert: true }
+    );
     if (KLAVIYO_PRIVATE_KEY && KLAVIYO_LIST_ID) {
       const r = await fetch("https://a.klaviyo.com/api/profile-subscription-bulk-create-jobs/", {
         method: "POST",
@@ -226,9 +274,7 @@ app.post("/api/subscribe", express.json({ limit: "10kb" }), async (req, res) => 
           relationships: { list: { data: { type: "list", id: KLAVIYO_LIST_ID } } }
         } })
       });
-      if (!r.ok) throw new Error(`Klaviyo ${r.status}: ${await r.text()}`);
-    } else {
-      appendJson(path.join(DATA_DIR, "subscribers.json"), { email, source, at: new Date().toISOString() });
+      if (!r.ok) console.error(`Klaviyo ${r.status}: ${await r.text()}`); // still saved in MongoDB
     }
     res.json({ ok: true });
   } catch (e) {
@@ -239,11 +285,14 @@ app.post("/api/subscribe", express.json({ limit: "10kb" }), async (req, res) => 
 
 // ---------- helpers ----------
 function clamp(n, lo, hi) { n = Number(n); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; }
-function readJson(f) { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return []; } }
-function appendJson(f, row) { const all = readJson(f); all.push(row); fs.writeFileSync(f, JSON.stringify(all, null, 2)); }
 function requireAdmin(req, res, next) {
   if (ADMIN_KEY && req.get("x-admin-key") === ADMIN_KEY) return next();
   res.sendStatus(401);
 }
 
-app.listen(PORT, () => console.log(`MARKSMEN NYC API on :${PORT}  (site: ${SITE_URL})`));
+// ---------- start ----------
+connectDb()
+  .then(() => app.listen(PORT, () => console.log(`MARKSMEN NYC API on :${PORT}  (site: ${SITE_URL})`)))
+  .catch(err => { console.error("❌ MongoDB connection failed:", err.message); process.exit(1); });
+
+process.on("SIGTERM", async () => { await client.close(); process.exit(0); });

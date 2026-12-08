@@ -6,14 +6,20 @@ backend/   → deploy to Render (Node web service)
 build/     → catalog.json (products/collections) + build.py page generator
 ```
 
-## 1. Deploy the backend (Render)
-1. Push `backend/` to GitHub, then create a Render **Web Service**: build `npm install`, start `npm start`.
-2. Add the variables from `.env.example` (Stripe keys, `SITE_URL`, `PUBLIC_API_URL`, `ADMIN_KEY`, optional Klaviyo).
-3. **Add a persistent disk** (e.g. mount `/var/data`) and set `DATA_DIR=/var/data`. Without it, custom designs and orders are erased on every redeploy.
-4. Stripe Dashboard → Webhooks → add `https://YOUR-API/api/webhook`, event `checkout.session.completed`, and copy the signing secret into `STRIPE_WEBHOOK_SECRET`.
-5. Create a Stripe promotion code (e.g. `PIT10`, 10% off) for the popup welcome offer. Checkout already accepts promo codes.
+## 1. Set up MongoDB Atlas (free)
+1. Sign up at mongodb.com/atlas and create a **Free** cluster.
+2. **Database Access** → add a database user (e.g. `marksmen-api`) with a strong password and "Read and write to any database".
+3. **Network Access** → add IP `0.0.0.0/0` (Render's IPs change, so the password is what protects the database).
+4. **Connect → Drivers** → copy the `mongodb+srv://...` string and put your password in place of `<password>`. That's `MONGODB_URI`.
+   Collections (`designs`, `design_previews`, `orders`, `subscribers`) are created automatically on first start.
 
-## 2. Upload the site (Hostinger)
+## 2. Deploy the backend (Render)
+1. Push `backend/` to GitHub, then create a Render **Web Service**: build `npm install`, start `npm start`.
+2. Add the variables from `.env.example` (`MONGODB_URI`, Stripe keys, `SITE_URL`, `PUBLIC_API_URL`, `ADMIN_KEY`, optional Klaviyo). No disk needed.
+3. Stripe Dashboard → Webhooks → add `https://YOUR-API/api/webhook`, event `checkout.session.completed`, and copy the signing secret into `STRIPE_WEBHOOK_SECRET`.
+4. Create a Stripe promotion code (e.g. `PIT10`, 10% off) for the popup welcome offer. Checkout already accepts promo codes.
+
+## 3. Upload the site (Hostinger)
 1. In `site/assets/js/config.js`, set the live `API_BASE` to your Render URL.
 2. Upload everything inside `site/` to `public_html` (File Manager or FTP). Include `.htaccess`.
 
@@ -33,11 +39,12 @@ Pricing: $40 base + $10 for each extra printed view (front, back, left sleeve, r
 Each order shows the design ID on the Stripe line item. You'll find the print files at:
 - `GET https://YOUR-API/api/designs/<id>/front.jpg` (also `back`, `left`, `right`)
 - `GET https://YOUR-API/api/designs/<id>` with header `x-admin-key: <ADMIN_KEY>`: logo IDs, positions, sizes, rotation and shirt color
-- `GET https://YOUR-API/api/orders` (admin key): all paid orders saved by the webhook
+- `GET https://YOUR-API/api/orders` (admin key): recent paid orders saved by the webhook
+- Or browse everything in Atlas → **Browse Collections**
 
 ## Local testing
 ```
-cd backend && cp .env.example .env   # add sk_test key, SITE_URL=http://localhost:5500
+cd backend && cp .env.example .env   # add MONGODB_URI, sk_test key, SITE_URL=http://localhost:5500
 npm install && npm start
 cd ../site && python3 -m http.server 5500   # open http://localhost:5500
 ```
