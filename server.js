@@ -8,6 +8,7 @@ const crypto = require("crypto");
 const Stripe = require("stripe");
 const { MongoClient, Binary } = require("mongodb");
 const CATALOG = require("./catalog");
+const mountAdmin = require("./admin");
 
 const {
   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
@@ -15,7 +16,7 @@ const {
   SITE_URL = "http://localhost:5500",          // your Hostinger domain, e.g. https://marksmennyc.com
   PUBLIC_API_URL = "http://localhost:4242",     // this server's public URL (used for design preview images)
   ALLOWED_ORIGINS = "",                         // extra comma-separated origins (e.g. https://www.marksmennyc.com)
-  ADMIN_KEY = "",
+  ADMIN_KEY = "", ORDER_NOTIFY_EMAIL = "",
   KLAVIYO_PRIVATE_KEY, KLAVIYO_LIST_ID,
   FREE_SHIPPING_MIN = "15000", SHIPPING_RATE = "800",
   STRIPE_AUTOMATIC_TAX = "false",
@@ -31,6 +32,9 @@ const PRINT_INCHES = { front: 12, back: 12, left: 4, right: 4 };  // print-area 
 const COLORS = ["black", "white", "heather", "red", "navy"];
 const COLOR_NAMES = { black: "Black", white: "White", heather: "Heather Gray", red: "Red", navy: "Navy Blue" };
 const LOGO_ID = /^[a-z0-9-]{1,60}$/;
+const TEXT_RE = /^[A-Za-z0-9 .'&#\-]{1,20}$/;
+const TEXT_FONTS = ["block", "varsity", "classic", "gothic"];
+const TEXT_COLORS = ["white", "black", "red", "navy", "gold", "gray"];
 const DESIGN_ID = /^[a-f0-9]{16}$/;
 const byId = Object.fromEntries(CATALOG.map(p => [p.id, p]));
 const CUSTOM = byId["custom-tee"];
@@ -38,6 +42,7 @@ const CUSTOM = byId["custom-tee"];
 // ---------- database ----------
 const client = new MongoClient(MONGODB_URI);
 let db, Designs, Previews, Orders, Subscribers;
+const readyHooks = [];
 
 async function connectDb() {
   await client.connect();
@@ -53,6 +58,7 @@ async function connectDb() {
     Subscribers.createIndex({ email: 1 }, { unique: true })
   ]);
   console.log(`🍃 Connected to MongoDB (${MONGODB_DB})`);
+  for (const fn of readyHooks) { try { await fn(); } catch (e) { console.error("Startup task failed:", e.message); } }
 }
 
 const app = express();
@@ -99,6 +105,13 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
           Designs.updateOne({ _id: i.designId }, { $push: { orders: { sessionId: session.id, size: i.size, qty: i.qty, at: order.createdAt } } })
         ));
         console.log(`✅ Order ${session.id}: ${order.items.length} line(s), $${order.amountTotal / 100}`);
+        if (ORDER_NOTIFY_EMAIL && adminCtx.sendMail) {
+          adminCtx.sendMail({
+            to: ORDER_NOTIFY_EMAIL,
+            subject: `New order: $${(order.amountTotal / 100).toFixed(2)} from ${order.name || order.email}`,
+            text: `${order.name || ""} <${order.email}>\n\n${order.items.map(i => `- ${i.name} · Size ${i.size} × ${i.qty}${i.designId ? ` (design ${i.designId})` : ""}`).join("\n")}\n\nOpen your Account page to fulfill it.`
+          }).catch(e => console.error("Order alert email failed:", e.message));
+        }
       }
     } catch (e) {
       console.error("Order save failed:", e);
@@ -107,6 +120,10 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
   }
   res.json({ received: true });
 });
+
+// Account page API (has its own login + limits), mounted before the public rate limiter
+const adminCtx = { env: { ...process.env, SITE_URL, PUBLIC_API_URL }, db: () => db, onReady: (fn) => readyHooks.push(fn) };
+mountAdmin(app, adminCtx);
 
 const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 100, standardHeaders: true, legacyHeaders: false });
 app.use("/api", limiter);
@@ -117,9 +134,16 @@ app.get("/api/health", async (_req, res) => {
 });
 
 // ---------- Custom tee designs ----------
+// Base price includes the first print spot. Each extra spot with a logo adds its spot fee;
+// each custom text line adds the text fee (first one free on a text-only shirt). Mirrors designer.js.
 function designPrice(views) {
-  const printed = VIEWS.filter(v => views[v]?.length).length;
-  return CUSTOM.price + Math.max(0, printed - 1) * CUSTOM.extraViewPrice;
+  const P = CUSTOM.pricing;
+  const all = VIEWS.flatMap(v => views[v] || []);
+  const texts = all.filter(l => l.type === "text").length;
+  const hasLogo = all.some(l => l.type !== "text");
+  const fees = VIEWS.filter(v => (views[v] || []).some(l => l.type !== "text")).map(v => P.spot[v]).sort((a, b) => b - a).slice(1);
+  const paidTexts = hasLogo ? texts : Math.max(0, texts - 1);
+  return CUSTOM.price + fees.reduce((n, f) => n + f, 0) + paidTexts * P.text;
 }
 
 app.post("/api/designs", express.json({ limit: "8mb" }), async (req, res) => {
@@ -133,10 +157,21 @@ app.post("/api/designs", express.json({ limit: "8mb" }), async (req, res) => {
     for (const v of VIEWS) {
       const layers = Array.isArray(views[v]) ? views[v] : [];
       if (layers.length > 10) return res.status(400).json({ error: "Max 10 logos per view." });
-      clean[v] = layers.map(l => ({
-        logoId: String(l.logoId), x: clamp(l.x, 0, 100), y: clamp(l.y, 0, 100), w: clamp(l.w, 5, 100), r: clamp(l.r, -180, 180)
-      })).map(l => ({ ...l, widthInches: +(l.w / 100 * PRINT_INCHES[v]).toFixed(2) }));
-      if (clean[v].some(l => !LOGO_ID.test(l.logoId))) return res.status(400).json({ error: "Unknown logo." });
+      clean[v] = [];
+      for (const l of layers) {
+        const pos = { x: clamp(l.x, 0, 100), y: clamp(l.y, 0, 100), w: clamp(l.w, 5, 100), r: clamp(l.r, -180, 180) };
+        pos.widthInches = +(pos.w / 100 * PRINT_INCHES[v]).toFixed(2);
+        if (l.type === "text") {
+          const text = String(l.text || "").trim();
+          if (!TEXT_RE.test(text)) return res.status(400).json({ error: "Text can be up to 20 letters, numbers, spaces or . ' & # -" });
+          if (!TEXT_FONTS.includes(l.font) || !TEXT_COLORS.includes(l.color)) return res.status(400).json({ error: "Pick a font and color for your text." });
+          clean[v].push({ type: "text", text, font: l.font, color: l.color, ...pos });
+        } else {
+          const logoId = String(l.logoId || "");
+          if (!LOGO_ID.test(logoId)) return res.status(400).json({ error: "Unknown logo." });
+          clean[v].push({ type: "logo", logoId, ...pos });
+        }
+      }
       total += clean[v].length;
     }
     if (!total) return res.status(400).json({ error: "Add at least one logo." });
@@ -261,7 +296,7 @@ app.post("/api/subscribe", express.json({ limit: "10kb" }), async (req, res) => 
     // always keep our own copy
     await Subscribers.updateOne(
       { email },
-      { $setOnInsert: { email, source, createdAt: new Date() }, $set: { lastSeenAt: new Date() } },
+      { $setOnInsert: { email, source, createdAt: new Date() }, $set: { lastSeenAt: new Date(), unsubscribed: false } },
       { upsert: true }
     );
     if (KLAVIYO_PRIVATE_KEY && KLAVIYO_LIST_ID) {
@@ -285,10 +320,7 @@ app.post("/api/subscribe", express.json({ limit: "10kb" }), async (req, res) => 
 
 // ---------- helpers ----------
 function clamp(n, lo, hi) { n = Number(n); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; }
-function requireAdmin(req, res, next) {
-  if (ADMIN_KEY && req.get("x-admin-key") === ADMIN_KEY) return next();
-  res.sendStatus(401);
-}
+function requireAdmin(req, res, next) { return adminCtx.requireAuth(req, res, next); }
 
 // ---------- start ----------
 connectDb()
