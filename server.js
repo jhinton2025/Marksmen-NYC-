@@ -13,12 +13,12 @@ const mountAdmin = require("./admin");
 const {
   STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
   MONGODB_URI, MONGODB_DB = "marksmen_nyc",
-  SITE_URL = "http://localhost:5500",          // your Hostinger domain, e.g. https://marksmennyc.com
+  SITE_URL = "http://localhost:5500",          // your Hostinger domain, e.g. https://marksmen.nyc
   PUBLIC_API_URL = "http://localhost:4242",     // this server's public URL (used for design preview images)
-  ALLOWED_ORIGINS = "",                         // extra comma-separated origins (e.g. https://www.marksmennyc.com)
+  ALLOWED_ORIGINS = "",                         // extra comma-separated origins (e.g. https://www.marksmen.nyc)
   ADMIN_KEY = "", ORDER_NOTIFY_EMAIL = "",
   KLAVIYO_PRIVATE_KEY, KLAVIYO_LIST_ID,
-  FREE_SHIPPING_MIN = "15000", SHIPPING_RATE = "800",
+  FREE_SHIPPING_MIN = "15000", SHIPPING_RATE = "1199",
   STRIPE_AUTOMATIC_TAX = "false",
   PORT = 4242
 } = process.env;
@@ -95,6 +95,7 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
           amount: li.amount_total,
           productId: li.price.product.metadata.product_id,
           size: li.price.product.metadata.size,
+          color: li.price.product.metadata.color || null,
           designId: li.price.product.metadata.design_id || null
         }))
       };
@@ -233,9 +234,12 @@ app.post("/api/checkout", express.json({ limit: "100kb" }), async (req, res) => 
       const qty = parseInt(it.qty, 10);
       if (!p) return res.status(400).json({ error: "An item in your bag is no longer available." });
       if (!p.sizes.includes(it.size)) return res.status(400).json({ error: `Pick a valid size for ${p.name}.` });
+      // collection pieces come in several colors; the custom tee carries its color in the saved design
+      const color = p.colors ? String(it.color || "") : "";
+      if (p.colors && !p.colors.includes(color)) return res.status(400).json({ error: `Pick a color for ${p.name}.` });
       if (!(qty >= 1 && qty <= 20)) return res.status(400).json({ error: "Quantity must be between 1 and 20." });
 
-      let name = p.name, unit = p.price, images = p.image ? [p.image] : [], designId = "";
+      let name = color ? `${p.name} · ${COLOR_NAMES[color]}` : p.name, unit = p.price, images = p.image ? [p.image] : [], designId = "";
       if (p.id === "custom-tee") {
         designId = String(it.designId || "");
         const d = DESIGN_ID.test(designId) && await Designs.findOne({ _id: designId });
@@ -252,9 +256,9 @@ app.post("/api/checkout", express.json({ limit: "100kb" }), async (req, res) => 
           unit_amount: unit,
           product_data: {
             name,
-            description: `Size ${it.size}${designId ? ` · Design ${designId}` : ""}`,
+            description: `${color ? COLOR_NAMES[color] + " · " : ""}Size ${it.size}${designId ? ` · Design ${designId}` : ""}`,
             images: images.filter(u => u.startsWith("https://")),
-            metadata: { product_id: p.id, size: it.size, design_id: designId }
+            metadata: { product_id: p.id, size: it.size, color, design_id: designId }
           }
         }
       });
@@ -294,11 +298,18 @@ app.post("/api/subscribe", express.json({ limit: "10kb" }), async (req, res) => 
 
   try {
     // always keep our own copy
+    const before = await Subscribers.findOne({ email }, { projection: { unsubscribed: 1, welcomedAt: 1 } });
     await Subscribers.updateOne(
       { email },
       { $setOnInsert: { email, source, createdAt: new Date() }, $set: { lastSeenAt: new Date(), unsubscribed: false } },
       { upsert: true }
     );
+    // welcome email: new sign-ups only (not people already on the list), sent in the background
+    if (!before?.welcomedAt && adminCtx.sendWelcome) {
+      adminCtx.sendWelcome(email)
+        .then(sent => sent && Subscribers.updateOne({ email }, { $set: { welcomedAt: new Date() } }))
+        .catch(e => console.error("Welcome email failed:", e.message));
+    }
     if (KLAVIYO_PRIVATE_KEY && KLAVIYO_LIST_ID) {
       const r = await fetch("https://a.klaviyo.com/api/profile-subscription-bulk-create-jobs/", {
         method: "POST",
